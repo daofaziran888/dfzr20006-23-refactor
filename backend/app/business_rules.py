@@ -9,6 +9,13 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from app.store import store
+from app.services.inspect_dispatch import (
+    DEFAULT_SHIFT,
+    GROUP_SIZE,
+    SOURCE_FOREMAN,
+    SOURCE_GAS,
+    registry,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -126,11 +133,10 @@ def gas_trigger_inspect_plan(gas_id: int) -> dict[str, Any]:
     if gas_val < GAS_ALERT_THRESHOLD:
         return {"ok": False, "message": f"瓦斯浓度 {gas_val}% 未达预警阈值"}
 
-    # 自动生成巡检计划
-    plans = store.rows("inspect_plan")
-    new_id = max((int(row.get("id", 0)) for row in plans), default=0) + 1
-    plan = {
-        "id": new_id,
+    # 阈值与确认状态校验沿用原规则；取号与追加收拢到巡检派单登记边界，
+    # 并发重复提交同一条瓦斯记录时幂等返回既有计划，只分配一个编号。
+    emergency = gas_val >= GAS_EMERGENCY_THRESHOLD
+    plan_fields = {
         "巡检区域": f"{gas.get('监测位置', '')} 瓦斯预警巡检",
         "巡检项目": "瓦斯浓度、一氧化碳浓度、通风状态",
         "计划日期": date.today().isoformat(),
@@ -141,11 +147,30 @@ def gas_trigger_inspect_plan(gas_id: int) -> dict[str, Any]:
         "备注说明": f"由瓦斯监测记录 {gas_id} 自动触发（浓度 {gas_val}%）",
         "status": "已确认",
         "pending": False,
-        "abnormal": gas_val >= GAS_EMERGENCY_THRESHOLD,
+        "abnormal": emergency,
         "trigger_gas_id": gas_id,
     }
-    plans.append(plan)
-    return {"ok": True, "message": f"已自动生成巡检计划 {new_id}", "plan": plan}
+    result = registry.register_batch(
+        source=SOURCE_GAS,
+        source_ref=gas_id,
+        entries=[
+            {
+                "group_no": None,
+                "plan_fields": plan_fields,
+                "risk_flag": emergency,
+                "team_text": "安监班组A",
+            }
+        ],
+        shift_no=DEFAULT_SHIFT,
+    )
+    plan = result["plans"][0]
+    receipt = {
+        "ok": True,
+        "message": f"已自动生成巡检计划 {plan['id']}",
+        "plan": plan,
+    }
+    registry.save_receipt(int(result["batch"]["id"]), receipt)
+    return receipt
 
 
 # ===========================================================================
@@ -408,22 +433,21 @@ def foreman_to_inspect(foreman_id: int) -> dict[str, Any]:
 
     work_area = str(foreman.get("作业面", ""))
 
-    if shift_enrollment < 3:
+    if shift_enrollment < GROUP_SIZE:
         return {"ok": False, "message": f"出勤人数 {shift_enrollment} 不足，无法分配巡检任务", "available": shift_enrollment}
 
-    # 按出勤人数创建巡检计划
-    inspect_teams = max(1, shift_enrollment // 3)
-    plans = store.rows("inspect_plan")
-    created: list[dict[str, Any]] = []
+    # 已确认人数每三人一组（GROUP_SIZE），准入规则沿用原逻辑；全部编组在同一个
+    # 登记边界、同一批次内取号追加，批次要么整组建好，要么一项不写，不会只派出半组。
+    inspect_teams = max(1, shift_enrollment // GROUP_SIZE)
+    entries = []
     for i in range(inspect_teams):
-        new_id = max((int(row.get("id", 0)) for row in plans), default=0) + 1
-        plan = {
-            "id": new_id,
-            "巡检区域": f"{work_area} 第{i+1}组区域",
+        group_no = i + 1
+        plan_fields = {
+            "巡检区域": f"{work_area} 第{group_no}组区域",
             "巡检项目": "安全设施、通风状态、瓦斯浓度",
             "计划日期": date.today().isoformat(),
-            "检查班组": f"班次{i+1}组",
-            "登记编号": f"INSP-F{foreman_id}-{i+1}",
+            "检查班组": f"班次{group_no}组",
+            "登记编号": f"INSP-F{foreman_id}-{group_no}",
             "负责人": foreman.get("负责人", "安监员"),
             "生效版本": "v1",
             "备注说明": f"由班前会记录 {foreman_id} 出勤 {shift_enrollment} 人自动分配",
@@ -432,15 +456,57 @@ def foreman_to_inspect(foreman_id: int) -> dict[str, Any]:
             "abnormal": False,
             "source_foreman_id": foreman_id,
         }
-        plans.append(plan)
-        created.append(plan)
+        entries.append(
+            {
+                "group_no": group_no,
+                "plan_fields": plan_fields,
+                "risk_flag": False,
+                "team_text": f"班次{group_no}组",
+            }
+        )
 
-    return {
+    result = registry.register_batch(
+        source=SOURCE_FOREMAN,
+        source_ref=foreman_id,
+        entries=entries,
+        shift_no=DEFAULT_SHIFT,
+    )
+    created = result["plans"]
+    receipt = {
         "ok": True,
         "message": f"已创建 {len(created)} 个巡检计划",
         "plans": created,
         "available": shift_enrollment,
     }
+    registry.save_receipt(int(result["batch"]["id"]), receipt)
+    return receipt
+
+
+# ===========================================================================
+# 巡检派单当班下发：清单锁定、整组下发、转班续办
+# （登记边界见 app.services.inspect_dispatch，路由层只做薄封装）
+# ===========================================================================
+
+def lock_inspect_dispatch_manifest(shift_no: str | None = None) -> dict[str, Any]:
+    """交班员锁定当班派工清单：锁定时点已登记的整组批次进入清单。"""
+    return registry.lock_shift_manifest(shift_no)
+
+
+def dispatch_inspect_shift(shift_no: str | None = None) -> dict[str, Any]:
+    """下发当班已锁定清单，已发计划不重复派出，返回本班实际巡检工单。"""
+    return registry.dispatch_shift(shift_no)
+
+
+def rollover_inspect_dispatch(
+    shift_no: str | None = None, next_shift: str | None = None
+) -> dict[str, Any]:
+    """本班未发出的整组批次转下一班，下一班可续办重派。"""
+    return registry.rollover_undispatched(shift_no, next_shift)
+
+
+def inspect_dispatch_manifest(shift_no: str | None = None) -> dict[str, Any]:
+    """读取当班派工清单：已发工单、待发/转班整组及来源对应关系。"""
+    return registry.shift_manifest(shift_no)
 
 
 # ===========================================================================

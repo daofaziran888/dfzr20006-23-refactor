@@ -117,6 +117,35 @@ def foreman_to_inspect(foreman_id: int) -> dict:
     return br.foreman_to_inspect(foreman_id)
 
 
+# ---- 巡检派单当班下发（瓦斯/班前会共用登记边界） ----
+
+@router.post("/inspect-dispatch/lock-manifest")
+def lock_inspect_dispatch_manifest(shift_no: str | None = Query(default=None)) -> dict:
+    """交班员锁定当班派工清单，锁定时点已登记的整组批次进入清单。"""
+    return br.lock_inspect_dispatch_manifest(shift_no)
+
+
+@router.post("/inspect-dispatch/dispatch")
+def dispatch_inspect_shift(shift_no: str | None = Query(default=None)) -> dict:
+    """下发当班已锁定清单：整组下发，已发计划不重复派出。"""
+    return br.dispatch_inspect_shift(shift_no)
+
+
+@router.post("/inspect-dispatch/rollover")
+def rollover_inspect_dispatch(
+    shift_no: str | None = Query(default=None),
+    next_shift: str | None = Query(default=None),
+) -> dict:
+    """本班未发出的整组批次转下一班续办。"""
+    return br.rollover_inspect_dispatch(shift_no, next_shift)
+
+
+@router.get("/inspect-dispatch/manifest")
+def inspect_dispatch_manifest(shift_no: str | None = Query(default=None)) -> dict:
+    """读取当班派工清单：已发工单、待发/转班整组及来源对应关系。"""
+    return br.inspect_dispatch_manifest(shift_no)
+
+
 # ---- Business rules ----
 
 @router.get("/license-expiry")

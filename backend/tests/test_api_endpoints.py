@@ -142,6 +142,68 @@ class TestCrossModuleEndpoints:
         data = resp.json()
         assert data["ok"] is True
 
+
+class TestInspectDispatchEndpoints:
+    """巡检派单登记边界：锁定、下发、转班、清单端点。"""
+
+    def _reset_store(self):
+        import importlib
+        import app.seed
+        from app.store import store as s
+        importlib.reload(app.seed)
+        s._tables = {
+            name: [dict(row) for row in rows]
+            for name, rows in app.seed.SEED_ROWS.items()
+        }
+
+    def test_lock_dispatch_rollover_flow(self):
+        self._reset_store()
+        # 瓦斯 1.62% 紧急工单登记
+        gas = client.post("/api/cross/gas-trigger-inspect/3")
+        assert gas.json()["ok"] is True
+        # 班前会确认 6 人 → 两个编组
+        from app.store import store
+        store.find("foreman_shift", 1)["出勤人数"] = 6
+        foreman = client.post("/api/cross/foreman-to-inspect/1")
+        assert len(foreman.json()["plans"]) == 2
+
+        # 锁定当班清单并下发
+        locked = client.post("/api/cross/inspect-dispatch/lock-manifest")
+        assert locked.status_code == 200
+        locked_data = locked.json()
+        assert len(locked_data["pending_batches"]) == 2
+
+        dispatched = client.post("/api/cross/inspect-dispatch/dispatch").json()
+        assert dispatched["order_count"] == 3  # 班前 2 组 + 瓦斯 1 项
+        sources = {o["source"] for o in dispatched["orders"]}
+        assert sources == {"foreman", "gas"}
+
+        # 交班后重复下发不重复派出
+        again = client.post("/api/cross/inspect-dispatch/dispatch").json()
+        assert again["order_count"] == 0
+
+        # 清单视图仍可读取已发工单与来源对应关系
+        manifest = client.get("/api/cross/inspect-dispatch/manifest").json()
+        assert len(manifest["dispatched_orders"]) == 3
+        foreman_orders = [o for o in manifest["dispatched_orders"] if o["source"] == "foreman"]
+        assert {o["team_text"] for o in foreman_orders} == {"班次1组", "班次2组"}
+
+    def test_undispatched_batch_rollover_and_requeue(self):
+        self._reset_store()
+        client.post("/api/cross/gas-trigger-inspect/2")  # 登记但不锁定
+        rollover = client.post(
+            "/api/cross/inspect-dispatch/rollover?next_shift=夜班"
+        ).json()
+        assert rollover["ok"] is True
+        assert len(rollover["rolled_batches"]) == 1
+        assert rollover["rolled_batches"][0]["source"] == "gas"
+
+        # 下一班锁定并续办下发
+        client.post("/api/cross/inspect-dispatch/lock-manifest?shift_no=夜班")
+        night = client.post("/api/cross/inspect-dispatch/dispatch?shift_no=夜班").json()
+        assert night["order_count"] == 1
+        assert night["orders"][0]["登记编号"] == "INSP-G2"
+
     def test_dashboard(self):
         resp = client.get("/api/cross/dashboard")
         assert resp.status_code == 200
